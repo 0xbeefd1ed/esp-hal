@@ -18,6 +18,8 @@ use esp_hal::{
     rtc_cntl::{SocResetReason, reset_reason},
     system::Cpu,
 };
+#[cfg(mipi_csi_driver_supported)]
+pub mod camera;
 
 /// Returns whether the build places code in PSRAM. On some chips, flash and PSRAM share one
 /// address range, so the address of the code does not show it.
