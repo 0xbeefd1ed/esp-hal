@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- USB OTG host: `embassy_usb_host::Driver::new_with_dma` moves the data by DMA.
 
 ### Changed
 
