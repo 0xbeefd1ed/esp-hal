@@ -2,7 +2,11 @@
 
 use crate::{mipi_dsi::MipiDsi, peripherals::MIPI_DSI_HOST};
 
-// DCS data type identifiers (MIPI DSI spec Table 7-1).
+// Data type identifiers (MIPI DSI spec Table 7-1).
+const DT_GENERIC_SHORT_WRITE_0: u8 = 0x03;
+const DT_GENERIC_SHORT_WRITE_1: u8 = 0x13;
+const DT_GENERIC_SHORT_WRITE_2: u8 = 0x23;
+const DT_GENERIC_LONG_WRITE: u8 = 0x29;
 const DT_DCS_SHORT_WRITE_0: u8 = 0x05;
 const DT_DCS_SHORT_WRITE_1: u8 = 0x15;
 const DT_DCS_LONG_WRITE: u8 = 0x39;
@@ -64,9 +68,51 @@ impl<'bus, 'd> DsiDbi<'bus, 'd> {
     /// Uses a short-write packet for 0 or 1 parameters, a long-write packet
     /// otherwise.
     pub fn write_cmd(&mut self, cmd: u8, params: &[u8]) -> Result<(), Error> {
+        self.write(
+            [
+                DT_DCS_SHORT_WRITE_0,
+                DT_DCS_SHORT_WRITE_1,
+                DT_DCS_LONG_WRITE,
+            ],
+            cmd,
+            params,
+        )
+    }
+
+    /// Sends a generic write with zero or more bytes.
+    ///
+    /// Some devices use generic writes instead of DCS commands, for example
+    /// bridge chips that map them to register writes.
+    ///
+    /// Uses a short-write packet for up to 2 bytes, a long-write packet
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PayloadTooLarge`] when `data` is longer than 65535 bytes.
+    pub fn write_generic(&mut self, data: &[u8]) -> Result<(), Error> {
+        match data {
+            [] => self.write([DT_GENERIC_SHORT_WRITE_0; 3], 0, &[]),
+            [first, rest @ ..] => self.write(
+                [
+                    DT_GENERIC_SHORT_WRITE_1,
+                    DT_GENERIC_SHORT_WRITE_2,
+                    DT_GENERIC_LONG_WRITE,
+                ],
+                *first,
+                rest,
+            ),
+        }
+    }
+
+    /// Sends `first` and `rest` in one packet.
+    ///
+    /// `data_types` holds the data types for 1 byte, 2 bytes and more bytes.
+    fn write(&mut self, data_types: [u8; 3], first: u8, rest: &[u8]) -> Result<(), Error> {
         let h = MIPI_DSI_HOST::regs();
         let vc = self.virtual_channel;
-        let payload_size = 1 + params.len(); // cmd byte + params
+        let [short_1, short_2, long] = data_types;
+        let payload_size = 1 + rest.len();
 
         if payload_size > u16::MAX as usize {
             return Err(Error::PayloadTooLarge);
@@ -74,17 +120,16 @@ impl<'bus, 'd> DsiDbi<'bus, 'd> {
 
         if payload_size > 2 {
             // Long write: push payload into FIFO 4 bytes at a time.
-            // First word: [cmd, params[0..3]].
-            let merged = params.len().min(3);
-            let mut word: u32 = cmd as u32;
-            for (i, &b) in params[..merged].iter().enumerate() {
+            // First word: [first, rest[0..3]].
+            let merged = rest.len().min(3);
+            let mut word: u32 = first as u32;
+            for (i, &b) in rest[..merged].iter().enumerate() {
                 word |= (b as u32) << (8 * (i + 1));
             }
             while h.cmd_pkt_status().read().gen_pld_w_full().bit_is_set() {}
             h.gen_pld_data().write(|w| unsafe { w.bits(word) });
 
-            let rest = &params[merged..];
-            let (chunks, tail) = rest.as_chunks::<4>();
+            let (chunks, tail) = rest[merged..].as_chunks::<4>();
             for chunk in chunks {
                 let w32 = u32::from_le_bytes(*chunk);
                 while h.cmd_pkt_status().read().gen_pld_w_full().bit_is_set() {}
@@ -103,26 +148,26 @@ impl<'bus, 'd> DsiDbi<'bus, 'd> {
             while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {}
             h.gen_hdr().write(|w| unsafe {
                 w.gen_vc().bits(vc);
-                w.gen_dt().bits(DT_DCS_LONG_WRITE);
+                w.gen_dt().bits(long);
                 w.gen_wc_lsbyte().bits((wc & 0xFF) as u8);
                 w.gen_wc_msbyte().bits((wc >> 8) as u8)
             });
         } else if payload_size == 2 {
-            // Short write with 1 param.
+            // Short write with 2 bytes.
             while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {}
             h.gen_hdr().write(|w| unsafe {
                 w.gen_vc().bits(vc);
-                w.gen_dt().bits(DT_DCS_SHORT_WRITE_1);
-                w.gen_wc_lsbyte().bits(cmd);
-                w.gen_wc_msbyte().bits(params[0])
+                w.gen_dt().bits(short_2);
+                w.gen_wc_lsbyte().bits(first);
+                w.gen_wc_msbyte().bits(rest[0])
             });
         } else {
-            // Short write with 0 params.
+            // Short write with 1 byte.
             while h.cmd_pkt_status().read().gen_cmd_full().bit_is_set() {}
             h.gen_hdr().write(|w| unsafe {
                 w.gen_vc().bits(vc);
-                w.gen_dt().bits(DT_DCS_SHORT_WRITE_0);
-                w.gen_wc_lsbyte().bits(cmd);
+                w.gen_dt().bits(short_1);
+                w.gen_wc_lsbyte().bits(first);
                 w.gen_wc_msbyte().bits(0)
             });
         }
