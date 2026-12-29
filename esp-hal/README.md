@@ -129,7 +129,7 @@ For a detailed per-chip support matrix, see the [documentation index](https://do
 | Driver            | Status |
 | ----------------- |:------:|
 | Camera interface  | 🚧     |
-| MIPI-CSI          | ❌     |
+| MIPI-CSI          | 🚧     |
 | MIPI-DSI          | 🚧     |
 | RGB display       | 🚧     |
 | SPI LCD interface | [❌][5374] [^1] |
@@ -139,7 +139,7 @@ For a detailed per-chip support matrix, see the [documentation index](https://do
 | Driver                       | Status |
 | ---------------------------- |:------:|
 | Bit Scrambler                | ❌     |
-| Image Signal Processor       | ❌     |
+| Image Signal Processor       | 🚧     |
 | Pixel Processing Accelerator | 🚧     |
 | JPEG Codec                   | 🚧     |
 | H.264 encoder                | ❌     |
