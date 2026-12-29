@@ -19,6 +19,9 @@
 //! esp-metadata-generated = { version = "...", features = ["build-script"] }
 //! ```
 //!
+//! This feature leaves out the macros below, so the features of several chips can be enabled
+//! together. This happens if one build contains firmware for several chips.
+//!
 //! ## Usage in firmware
 //!
 //! To use the various macros, add the crate to your `Cargo.toml` dependencies.
@@ -99,31 +102,31 @@
 //! ```
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(feature = "build-script"), no_std)]
-#[cfg(feature = "esp32")]
+#[cfg(all(feature = "esp32", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32.rs");
-#[cfg(feature = "esp32c2")]
+#[cfg(all(feature = "esp32c2", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32c2.rs");
-#[cfg(feature = "esp32c3")]
+#[cfg(all(feature = "esp32c3", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32c3.rs");
-#[cfg(feature = "esp32c5")]
+#[cfg(all(feature = "esp32c5", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32c5.rs");
-#[cfg(feature = "esp32c6")]
+#[cfg(all(feature = "esp32c6", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32c6.rs");
-#[cfg(feature = "esp32c61")]
+#[cfg(all(feature = "esp32c61", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32c61.rs");
-#[cfg(feature = "esp32h2")]
+#[cfg(all(feature = "esp32h2", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32h2.rs");
-#[cfg(feature = "esp32h21")]
+#[cfg(all(feature = "esp32h21", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32h21.rs");
-#[cfg(feature = "esp32h4")]
+#[cfg(all(feature = "esp32h4", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32h4.rs");
-#[cfg(feature = "esp32p4")]
+#[cfg(all(feature = "esp32p4", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32p4.rs");
-#[cfg(feature = "esp32s2")]
+#[cfg(all(feature = "esp32s2", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32s2.rs");
-#[cfg(feature = "esp32s3")]
+#[cfg(all(feature = "esp32s3", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32s3.rs");
-#[cfg(feature = "esp32s31")]
+#[cfg(all(feature = "esp32s31", any(not(feature = "build-script"), docsrs)))]
 include!("_generated_esp32s31.rs");
 #[cfg(any(feature = "build-script", docsrs))]
 include!("_build_script_utils.rs");

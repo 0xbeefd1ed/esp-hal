@@ -1560,8 +1560,10 @@ pub fn generate_lib_rs() -> TokenStream {
     let chips = Chip::iter().map(|c| {
         let feature = format!("{c}");
         let file = format!("_generated_{c}.rs");
+        // Build scripts don't need these macros. Cargo builds this crate once for all build scripts,
+        // so if one build contains firmware for several chips, they would be defined several times.
         quote! {
-            #[cfg(feature = #feature)]
+            #[cfg(all(feature = #feature, any(not(feature = "build-script"), docsrs)))]
             include!(#file);
         }
     });
@@ -1583,6 +1585,9 @@ pub fn generate_lib_rs() -> TokenStream {
         //! [build-dependencies]
         //! esp-metadata-generated = { version = "...", features = ["build-script"] }
         //! ```
+        //!
+        //! This feature leaves out the macros below, so the features of several chips can be enabled
+        //! together. This happens if one build contains firmware for several chips.
         //!
         //! ## Usage in firmware
         //!
