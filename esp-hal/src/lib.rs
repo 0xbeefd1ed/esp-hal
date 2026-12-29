@@ -461,6 +461,8 @@ unstable_driver! {
     pub mod usb;
     #[cfg(ethernet_driver_supported)]
     pub mod ethernet;
+    #[cfg(isp_driver_supported)]
+    pub mod isp;
     #[cfg(mipi_csi_driver_supported)]
     pub mod mipi_csi;
     #[cfg(mipi_dsi_driver_supported)]

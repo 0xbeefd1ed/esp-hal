@@ -3,18 +3,19 @@
 //!
 //! ## Overview
 //!
-//! MIPI CSI-2 receiver of the ESP32-P4. The driver configures the CSI host,
-//! the CSI bridge and the ISP in bypass, and captures frames into memory
-//! through one channel of the shared DW-GDMA (VDMA) controller. Sensor setup,
-//! for example over SCCB, is not part of this driver.
+//! MIPI CSI-2 receiver of the ESP32-P4. The driver configures the CSI host and
+//! the CSI bridge, and captures frames into memory through one channel of the
+//! shared DW-GDMA (VDMA) controller. The frames pass through the
+//! [ISP](crate::isp), which this driver puts in bypass for raw formats. Sensor
+//! setup, for example over SCCB, is not part of this driver.
 //!
 //! ## Configuration
 //!
 //! ### Supported configurations
 //!
 //! - 1 or 2 data lanes, 90 to 1500 Mbps per lane.
-//! - RAW8 (data type `0x2a`) only, stored one byte per pixel, unprocessed. The Bayer order is
-//!   whatever the sensor sends.
+//! - RAW8 and RAW10 (data types `0x2a` and `0x2b`), stored as the sensor sends them.
+//! - YCbCr 4:2:2 and RGB565, if an [`Isp`](crate::isp::Isp) processes the pictures.
 //! - Frame width and height up to 4095 pixels, with a frame size that is a multiple of 8 bytes and
 //!   fits one DMA block.
 //!
@@ -22,7 +23,8 @@
 //! Board: 2 lanes at 288 Mbps, 1024 × 600 RAW8 at 30 fps into PSRAM, alone and
 //! while MIPI-DSI streams to a panel. Buffers in internal memory, 1 lane,
 //! other lane rates, other resolutions and other sensors use the same code but
-//! are not verified.
+//! are not verified. Also with an IMX708 sensor on a Waveshare ESP32-P4-NANO: 2 lanes at
+//! 900 Mbps, 1920 × 1080 RAW10, stored as RAW10 and as YCbCr 4:2:2.
 //!
 //! ### Power
 //!
@@ -48,7 +50,7 @@
 //!
 //! - Single frame: [`CsiCapture::receive`], [`CsiCapture::receive_with`] and
 //!   [`CsiCapture::receive_with_interrupt`] borrow the buffer for one frame and block until it
-//!   completes, fails or times out. There is no async single-frame capture.
+//!   completes, fails or times out. [`CsiCapture::receive_async`] does not block.
 //! - Continuous: [`CsiCapture::into_stream`] takes two `'static` buffers. The DMA interrupt starts
 //!   each frame on the other buffer and hands out the newest completed frame as a [`StreamFrame`],
 //!   which the DMA does not write while it lives. [`CsiStream::next_frame`] polls for it with a
@@ -74,7 +76,7 @@
 //!
 //! ### Limitations
 //!
-//! - No RAW10, RAW12, YUV422 or RGB formats, and no ISP processing.
+//! - No RAW12, YUV422 or RGB formats from the sensor.
 //! - One frame per DMA block, so no frames larger than one block.
 //! - Embedded data and other non-image packets are not captured.
 //! - A source that stops in the middle of a frame leaves the CSI host waiting for that frame's end,
@@ -116,8 +118,10 @@
 
 use core::{
     fmt,
+    future::poll_fn,
     marker::PhantomData,
     sync::atomic::{AtomicU8, Ordering},
+    task::Poll,
 };
 
 use procmacros::BuilderLite;
@@ -136,6 +140,7 @@ use crate::{
     Async,
     Blocking,
     DriverMode,
+    asynch::AtomicWaker,
     dma::{
         DmaBufError,
         aligned::DmaAlignedMut,
@@ -153,6 +158,7 @@ use crate::{
             unregister_channel_handler,
         },
     },
+    isp,
     mipi_dphy_power::DphyPower,
     peripherals::{HP_SYS_CLKRST, ISP, MIPI_CSI, MIPI_CSI_BRIDGE, MIPI_CSI_HOST},
     system::{GenericPeripheralGuard, Peripheral},
@@ -167,7 +173,6 @@ const MAX_LANE_RATE_MBPS: u16 = 1500;
 // The next aperture, `0x5010_5000`, is the DSI bridge FIFO.
 const CSI_BRG_MEM_BASE: u32 = 0x5010_4000;
 const CSI_BRG_AFULL_THRESHOLD: u16 = 960;
-const CSI_RAW8_DATA_TYPE: u8 = 0x2A;
 // Long-packet data types the bridge passes on: the YUV, RGB and RAW ranges of
 // the CSI-2 data type table. ESP-IDF uses the same filter.
 // See <https://github.com/espressif/esp-idf/blob/662a3be3547/components/esp_hal_cam/mipi_csi_hal.c#L74-L75>.
@@ -177,8 +182,6 @@ const CSI_DATA_TYPE_MAX: u8 = 0x2F;
 // gets an 80 MHz clock from PLL_F240M, the CSI input and register updates at
 // the next vsync, as in ESP-IDF's processor setup.
 // See <https://github.com/espressif/esp-idf/blob/662a3be3547/components/esp_driver_isp/src/isp_core.c#L116-L178>.
-const ISP_CLK_SRC_PLL_F240M: u8 = 1;
-const ISP_CLK_DIV_80MHZ: u8 = 2;
 const ISP_IN_SRC_CSI: u8 = 0;
 const ISP_SHADOW_UPDATE_NEXT_VSYNC: u8 = 2;
 
@@ -378,21 +381,27 @@ impl core::error::Error for ConfigError {}
 pub enum CapturePixelFormat {
     /// MIPI CSI-2 RAW8 (`data type = 0x2a`).
     Raw8,
+    /// MIPI CSI-2 RAW10 (`data type = 0x2b`), packed: four pixels in five bytes.
+    Raw10,
+    /// YCbCr 4:2:2 from the [ISP](crate::isp), as `Cb, Y0, Cr, Y1` for each pair of pixels.
+    Yuv422,
+    /// Little-endian RGB565 from the [ISP](crate::isp).
+    Rgb565,
 }
 
 impl CapturePixelFormat {
     #[inline]
-    const fn bytes_per_pixel(self) -> usize {
+    const fn bits_per_pixel(self) -> usize {
         match self {
-            Self::Raw8 => 1,
+            Self::Raw8 => 8,
+            Self::Raw10 => 10,
+            Self::Yuv422 | Self::Rgb565 => 16,
         }
     }
 
-    #[inline]
-    const fn csi_data_type(self) -> u8 {
-        match self {
-            Self::Raw8 => CSI_RAW8_DATA_TYPE,
-        }
+    /// Whether the ISP passes the sensor data on without processing it.
+    const fn bypasses_isp(self) -> bool {
+        matches!(self, Self::Raw8 | Self::Raw10)
     }
 }
 
@@ -430,7 +439,7 @@ struct ValidatedCaptureConfig {
     frame_height: u16,
     frame_bytes: usize,
     transfer_size_units: u32,
-    csi_data_type: u8,
+    pixel_format: CapturePixelFormat,
     timeout: Duration,
     dma_axi: DmaAxiConfig,
 }
@@ -454,16 +463,15 @@ impl CaptureConfig {
         else {
             return Err(CaptureConfigError::FrameSizeOverflow);
         };
-        let Some(frame_bytes) = frame_pixels.checked_mul(self.pixel_format.bytes_per_pixel())
-        else {
+        let Some(frame_bits) = frame_pixels.checked_mul(self.pixel_format.bits_per_pixel()) else {
             return Err(CaptureConfigError::FrameSizeOverflow);
         };
 
-        if !frame_bytes.is_multiple_of(8) {
+        if !frame_bits.is_multiple_of(64) {
             return Err(CaptureConfigError::FrameSizeNotAlignedToTransferWidth);
         }
 
-        let transfer_size_units = (frame_bytes / 8) as u32;
+        let transfer_size_units = (frame_bits / 64) as u32;
         if transfer_size_units == 0 || transfer_size_units > MAX_BLOCK_TRANSFER_SIZE_UNITS {
             return Err(CaptureConfigError::FrameTooLargeForSingleDmaBlock);
         }
@@ -471,9 +479,9 @@ impl CaptureConfig {
         Ok(ValidatedCaptureConfig {
             frame_width: self.frame_width,
             frame_height: self.frame_height,
-            frame_bytes,
+            frame_bytes: frame_bits / 8,
             transfer_size_units,
-            csi_data_type: self.pixel_format.csi_data_type(),
+            pixel_format: self.pixel_format,
             timeout: self.timeout,
             dma_axi: self.dma_axi_config,
         })
@@ -719,7 +727,7 @@ pub struct MipiCsi<'d> {
 /// available. The blocking methods work in both modes.
 pub struct CsiCapture<'d, Dm: DriverMode = Blocking> {
     // Dropped first, so the DMA channel stops before the clocks are gated.
-    _shutdown: CaptureShutdown,
+    shutdown: CaptureShutdown,
     csi: MipiCsi<'d>,
     config: ValidatedCaptureConfig,
     dma_channel: DwGdmaChannel,
@@ -730,15 +738,20 @@ pub struct CsiCapture<'d, Dm: DriverMode = Blocking> {
 
 /// Stops the capture channel and the ISP bypass when a [`CsiCapture`] is
 /// dropped.
-struct CaptureShutdown(DwGdmaChannel);
+struct CaptureShutdown {
+    channel: DwGdmaChannel,
+    bypasses_isp: bool,
+}
 
 impl Drop for CaptureShutdown {
     fn drop(&mut self) {
-        if !stop_transfer(self.0) {
+        if !stop_transfer(self.channel) {
             panic!("mipi-csi DMA shutdown failed in Drop");
         }
-        clear_transfer_status(self.0);
-        disable_isp_bypass();
+        clear_transfer_status(self.channel);
+        if self.bypasses_isp {
+            isp::disable();
+        }
     }
 }
 
@@ -805,10 +818,15 @@ impl<'d> MipiCsi<'d> {
 
         self.configure_bridge_capture(config);
         clear_bridge_interrupts();
-        enable_isp_bypass(config);
+        if config.pixel_format.bypasses_isp() {
+            enable_isp_bypass(config);
+        }
 
         Ok(CsiCapture {
-            _shutdown: CaptureShutdown(dma_channel),
+            shutdown: CaptureShutdown {
+                channel: dma_channel,
+                bypasses_isp: config.pixel_format.bypasses_isp(),
+            },
             csi: self,
             config,
             dma_channel,
@@ -892,10 +910,6 @@ impl<'d> MipiCsi<'d> {
         bridge
             .buf_flow_ctl()
             .modify(|_, w| unsafe { w.csi_buf_afull_thrd().bits(CSI_BRG_AFULL_THRESHOLD) });
-        debug_assert!(
-            (CSI_DATA_TYPE_MIN..=CSI_DATA_TYPE_MAX).contains(&config.csi_data_type),
-            "capture data type is outside the CSI bridge packet filter"
-        );
         bridge.data_type_cfg().write(|w| unsafe {
             w.data_type_min().bits(CSI_DATA_TYPE_MIN);
             w.data_type_max().bits(CSI_DATA_TYPE_MAX)
@@ -963,12 +977,57 @@ impl<'d> CsiCapture<'d, Async> {
     pub fn into_blocking(self) -> CsiCapture<'d, Blocking> {
         self.into_mode()
     }
+
+    /// Captures one frame into `buffer`, and waits for the DMA interrupt.
+    ///
+    /// Dropping the future stops the capture. There is no timeout, and the DMA does not
+    /// interrupt when the source stops, so use a timer future to bound the wait.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::receive_with_interrupt`], but never [`ReceiveError::Timeout`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the DMA channel cannot be shown to have stopped, as [`Self::receive`] does.
+    pub async fn receive_async(&mut self, buffer: &mut [u8]) -> Result<(), ReceiveError> {
+        /// Stops the DMA before the borrow of the buffer ends.
+        struct Transfer<'a, 'd>(&'a mut CsiCapture<'d, Async>);
+
+        impl Drop for Transfer<'_, '_> {
+            fn drop(&mut self) {
+                self.0.disarm_completion_interrupt();
+                let channel = self.0.dma_channel;
+                if !self.0.stop_transfer() && (channel.is_enabled() || channel.abort_in_progress())
+                {
+                    panic!("mipi-csi DMA shutdown failed");
+                }
+            }
+        }
+
+        let buffer_len = buffer.len();
+        let dma_buffer = self.start_capture(buffer, CompletionWait::Interrupt)?;
+        let transfer = Transfer(self);
+        poll_fn(|cx| {
+            // Registered before the check, so a completion after it wakes this task.
+            COMPLETION_WAKER.register(cx.waker());
+            if COMPLETION_IRQ_STATE.load(Ordering::Acquire) == COMPLETION_IRQ_ARMED {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        // The registers keep their state for `finish_capture`.
+        drop(transfer);
+        self.finish_capture(dma_buffer, buffer_len, Instant::now())
+    }
 }
 
 impl<'d, Dm: DriverMode> CsiCapture<'d, Dm> {
     fn into_mode<Dm2: DriverMode>(self) -> CsiCapture<'d, Dm2> {
         CsiCapture {
-            _shutdown: self._shutdown,
+            shutdown: self.shutdown,
             csi: self.csi,
             config: self.config,
             dma_channel: self.dma_channel,
@@ -1054,7 +1113,10 @@ impl<'d, Dm: DriverMode> CsiCapture<'d, Dm> {
         self.dma_channel
             .configure(csi_dma_channel_config(config.dma_axi));
         self.csi.configure_bridge_capture(config);
-        enable_isp_bypass(config);
+        self.shutdown.bypasses_isp = config.pixel_format.bypasses_isp();
+        if self.shutdown.bypasses_isp {
+            enable_isp_bypass(config);
+        }
         self.config = config;
         Ok(())
     }
@@ -1095,14 +1157,33 @@ impl<'d, Dm: DriverMode> CsiCapture<'d, Dm> {
         start_source: impl FnOnce(),
         wait: CompletionWait,
     ) -> Result<(), ReceiveError> {
+        let buffer_len = buffer.len();
+        let dma_buffer = self.start_capture(buffer, wait)?;
+
+        start_source();
+
+        let deadline = Instant::now() + self.config.timeout;
+        if wait == CompletionWait::Interrupt {
+            // `finish_capture` then classifies the capture from the
+            // registers. After a completion it ends on its first pass.
+            self.wait_for_completion_interrupt(deadline);
+        }
+        self.finish_capture(dma_buffer, buffer_len, deadline)
+    }
+
+    /// Starts the DMA on `buffer`. The caller must not let go of the returned buffer before
+    /// the channel stopped.
+    fn start_capture<'b>(
+        &mut self,
+        buffer: &'b mut [u8],
+        wait: CompletionWait,
+    ) -> Result<DmaAlignedMut<'b, [u8]>, ReceiveError> {
         if buffer.len() < self.config.frame_bytes {
             return Err(ReceiveError::BufferTooSmall {
                 required: self.config.frame_bytes,
                 provided: buffer.len(),
             });
         }
-        let buffer_len = buffer.len();
-
         let mut dma_buffer = DmaAlignedMut::new(&mut buffer[..self.config.frame_bytes])
             .map_err(ReceiveError::InvalidBuffer)?;
 
@@ -1120,15 +1201,17 @@ impl<'d, Dm: DriverMode> CsiCapture<'d, Dm> {
             self.arm_completion_interrupt();
         }
         self.start_transfer(dst_start);
+        Ok(dma_buffer)
+    }
 
-        start_source();
-
-        let deadline = Instant::now() + self.config.timeout;
-        if wait == CompletionWait::Interrupt {
-            // The polling loop below then classifies the capture from the
-            // registers. After a completion it ends on its first pass.
-            self.wait_for_completion_interrupt(deadline);
-        }
+    /// Waits until the capture that writes `dma_buffer` is over, and stops the DMA.
+    fn finish_capture(
+        &mut self,
+        mut dma_buffer: DmaAlignedMut<'_, [u8]>,
+        buffer_len: usize,
+        deadline: Instant,
+    ) -> Result<(), ReceiveError> {
+        let dst_start = dma_buffer.as_mut_ptr() as u32;
         let (status, result) = loop {
             let status = self.capture_status();
             let result = if status.dma_status.error {
@@ -1193,6 +1276,11 @@ impl<'d, Dm: DriverMode> CsiCapture<'d, Dm> {
             core::hint::spin_loop();
         }
 
+        self.disarm_completion_interrupt();
+    }
+
+    /// Masks the interrupt and records what it reported.
+    fn disarm_completion_interrupt(&mut self) {
         self.dma_channel.set_interrupt_signal_enable(0);
         unregister_channel_handler(self.dma_channel);
         // The handler can no longer run, so its results are final.
@@ -1296,6 +1384,8 @@ const COMPLETION_IRQ_OWN: u8 = 2;
 const COMPLETION_IRQ_FOREIGN: u8 = 3;
 
 static COMPLETION_IRQ_STATE: AtomicU8 = AtomicU8::new(COMPLETION_IRQ_IDLE);
+/// Woken after [`COMPLETION_IRQ_STATE`] leaves [`COMPLETION_IRQ_ARMED`].
+static COMPLETION_WAKER: AtomicWaker = AtomicWaker::new();
 
 /// Records which source raised the interrupt, called by the shared DW-GDMA dispatcher only for
 /// the capture channel.
@@ -1315,6 +1405,7 @@ fn completion_interrupt_handler(channel: DwGdmaChannel, _pending: u32) {
         COMPLETION_IRQ_FOREIGN
     };
     COMPLETION_IRQ_STATE.store(state, Ordering::Release);
+    COMPLETION_WAKER.wake();
 }
 
 /// Polls `condition` until it holds or `timeout_ms` passes, then checks it once
@@ -1409,18 +1500,7 @@ pub(super) fn flush_bridge_fifo() {
 /// Passes the CSI input through the ISP unprocessed. The bridge receives no
 /// data while the ISP clock or its MIPI input gate is off.
 fn enable_isp_bypass(config: ValidatedCaptureConfig) {
-    let clkrst = HP_SYS_CLKRST::regs();
-    clkrst.peri_clk_ctrl25().modify(|_, w| unsafe {
-        w.isp_clk_src_sel().bits(ISP_CLK_SRC_PLL_F240M);
-        w.isp_clk_en().set_bit()
-    });
-    clkrst
-        .peri_clk_ctrl26()
-        .modify(|_, w| unsafe { w.isp_clk_div_num().bits(ISP_CLK_DIV_80MHZ) });
-    clkrst.hp_rst_en0().modify(|_, w| w.rst_en_isp().set_bit());
-    clkrst
-        .hp_rst_en0()
-        .modify(|_, w| w.rst_en_isp().clear_bit());
+    isp::enable_clock(3);
 
     let isp = ISP::regs();
     isp.cntl().write(|w| unsafe { w.bits(0) });
@@ -1436,7 +1516,8 @@ fn enable_isp_bypass(config: ValidatedCaptureConfig) {
         w.mipi_data_en().set_bit()
     });
     // In bypass the line length is counted in 32-bit words.
-    let line_words = (config.frame_width as u32 * 8).div_ceil(32) as u16;
+    let line_words =
+        (config.frame_width as usize * config.pixel_format.bits_per_pixel()).div_ceil(32) as u16;
     isp.frame_cfg().write(|w| unsafe {
         w.bits(0);
         w.vadr_num().bits(config.frame_height - 1);
@@ -1444,15 +1525,6 @@ fn enable_isp_bypass(config: ValidatedCaptureConfig) {
     });
     isp.shadow_reg_ctrl()
         .modify(|_, w| unsafe { w.shadow_update_sel().bits(ISP_SHADOW_UPDATE_NEXT_VSYNC) });
-}
-
-fn disable_isp_bypass() {
-    let isp = ISP::regs();
-    isp.cntl().write(|w| unsafe { w.bits(0) });
-    isp.clk_en().write(|w| w.clk_en().clear_bit());
-    HP_SYS_CLKRST::regs()
-        .peri_clk_ctrl25()
-        .modify(|_, w| w.isp_clk_en().clear_bit());
 }
 
 impl Drop for MipiCsi<'_> {
