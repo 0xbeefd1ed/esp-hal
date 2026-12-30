@@ -56,10 +56,12 @@ async fn main(_spawner: Spawner) {
         .await
         .unwrap();
 
-    log::info!("Found {:?}", res);
-
     if res.len() == 0 {
         log::info!("No networks found - might indicate there is a problem");
+    }
+
+    for ap in res {
+        log::info!("Found {:?}", ap);
     }
 
     log::info!("Test done");

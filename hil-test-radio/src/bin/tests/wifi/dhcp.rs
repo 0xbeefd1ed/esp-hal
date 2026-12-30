@@ -87,8 +87,7 @@ mod tests {
         );
 
         let scan_config = ScanConfig::default().with_max(10);
-        let result = controller.scan_async(&scan_config).await.unwrap();
-        let _ = result;
+        let _ = controller.scan_async(&scan_config).await.unwrap();
 
         spawner.spawn(connection(controller).unwrap());
         spawner.spawn(net_task(runner).unwrap());

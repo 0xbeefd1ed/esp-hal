@@ -81,15 +81,13 @@ async fn main(_spawner: Spawner) {
                 continue;
             }
 
-            let mut aps = aps.unwrap().unwrap();
+            let aps = aps.unwrap().unwrap();
             log::info!("Found {} access points", aps.len());
-            if aps.is_empty() {
+            let Some(best_one) = aps.max_by_key(|ap| ap.signal_strength) else {
                 log::info!("No access points found.");
                 Timer::after(Duration::from_secs(2)).await;
                 continue;
-            }
-            aps.sort_by(|x, y| y.signal_strength.cmp(&x.signal_strength));
-            let best_one = aps.first().unwrap();
+            };
             log::info!("Best AP found: {:?}", best_one);
             log::info!("Connecting to WiFi SSID: {}", SSID);
 

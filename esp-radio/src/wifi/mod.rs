@@ -3782,6 +3782,9 @@ ignored."
     ///
     /// Scanning is not supported in AccessPoint-only mode.
     ///
+    /// The returned iterator reads the access points from the Wi-Fi driver one by one. Dropping it
+    /// frees those that were not read.
+    ///
     /// ## Example
     ///
     /// ```rust,no_run
@@ -3796,10 +3799,7 @@ ignored."
     /// }
     /// # {after_snippet}
     /// ```
-    pub async fn scan_async(
-        &mut self,
-        config: &ScanConfig,
-    ) -> Result<Vec<AccessPointInfo>, WifiError> {
+    pub async fn scan_async(&mut self, config: &ScanConfig) -> Result<ScanResults<'_>, WifiError> {
         let mut subscriber = EVENT_CHANNEL
             .subscriber()
             .expect("Unable to subscribe to events - consider increasing the internal event channel subscriber count");
@@ -3823,8 +3823,11 @@ ignored."
 
         core::mem::forget(guard);
 
-        let limit = config.max.unwrap_or(usize::MAX);
-        Ok(ScanResults::new(self)?.take(limit).collect::<Vec<_>>())
+        let mut results = ScanResults::new(self)?;
+        if let Some(max) = config.max {
+            results.limit(max);
+        }
+        Ok(results)
     }
 
     #[procmacros::doc_replace]
