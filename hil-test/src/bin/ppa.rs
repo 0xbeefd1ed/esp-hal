@@ -3063,6 +3063,105 @@ mod tests {
             Error::UnsupportedMemoryRegion
         );
     }
+    #[test]
+    fn test_paint_copy(mut ctx: Context) {
+        const SIZE: Size = Size {
+            width: 32,
+            height: 24,
+        };
+        const GRAY: Rgb = Rgb {
+            r: 100,
+            g: 100,
+            b: 100,
+        };
+
+        let mut painter = Painter::new(
+            ctx.ppa.reborrow(),
+            ctx.tx0.reborrow(),
+            ctx.tx1.reborrow(),
+            ctx.rx0.reborrow(),
+        );
+        let data = &mut ctx.destination[..SIZE.width * SIZE.height * 3];
+        let from = Offset { x: 2, y: 1 };
+        for i in 0..12 * 9 {
+            let size = Size {
+                width: 1 + i % 12,
+                height: 1 + i / 12,
+            };
+            // To the right, and then both down. The fill checks that other operations still work.
+            let (right, below) = (
+                Offset {
+                    x: from.x + size.width,
+                    y: from.y,
+                },
+                Offset {
+                    x: from.x,
+                    y: from.y + size.height,
+                },
+            );
+            painter
+                .paint(Image { data, size: SIZE }, |canvas| {
+                    for (i, pixel) in canvas
+                        .pixels()?
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *pixel = [(i % SIZE.width) as u8, (i / SIZE.width) as u8, 7];
+                    }
+                    canvas.copy(from, right, size)?;
+                    let both = Size {
+                        width: 2 * size.width,
+                        height: size.height,
+                    };
+                    canvas.copy(from, below, both)?;
+                    canvas.fill(
+                        Offset { x: 30, y: 20 },
+                        Size {
+                            width: 2,
+                            height: 3,
+                        },
+                        GRAY,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            for (i, pixel) in data.as_chunks::<3>().0.iter().enumerate() {
+                let (x, y) = (i % SIZE.width, i / SIZE.width);
+                let copied = (from.x..from.x + 2 * size.width).contains(&x)
+                    && (from.y..from.y + 2 * size.height).contains(&y);
+                let expected = if copied {
+                    let x = from.x + (x - from.x) % size.width;
+                    let y = from.y + (y - from.y) % size.height;
+                    [x as u8, y as u8, 7]
+                } else if x >= 30 && (20..23).contains(&y) {
+                    [100; 3]
+                } else {
+                    [x as u8, y as u8, 7]
+                };
+                assert_eq!(pixel, &expected, "{size:?}: {x}, {y}");
+            }
+        }
+
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                let size = Size {
+                    width: 4,
+                    height: 4,
+                };
+                let outside = Offset { x: 29, y: 0 };
+                assert_eq!(
+                    canvas.copy(outside, Offset::default(), size),
+                    Err(Error::InvalidSize)
+                );
+                assert_eq!(
+                    canvas.copy(Offset::default(), outside, size),
+                    Err(Error::InvalidSize)
+                );
+            })
+            .unwrap();
+    }
 
     // The engine sends more data than necessary for a fill of one pixel.
     #[test]

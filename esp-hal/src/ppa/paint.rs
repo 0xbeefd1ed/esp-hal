@@ -324,6 +324,37 @@ impl Canvas<'_, '_> {
         Ok(())
     }
 
+    /// Copies a rectangle to another position in the image.
+    ///
+    /// The two rectangles must not overlap. Otherwise, the pixels in the second one are
+    /// unspecified.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidSize`] when a rectangle is empty or not inside the image.
+    /// - [`Error::Hardware`] when the operation before this one failed.
+    #[instability::unstable]
+    pub fn copy(&mut self, from: Offset, to: Offset, size: Size) -> Result<(), Error> {
+        self.validate(from, size)?;
+        self.validate(to, size)?;
+        self.prepare()?;
+        self.descriptors[0] = self.image_descriptor(to, size);
+        self.descriptors[1] = self.image_descriptor(from, size);
+        writeback(&self.descriptors[..2]);
+
+        // The DMA does this without the PPA.
+        // SAFETY: The descriptors and the image stay valid until `wait`, which `Painter::paint`
+        // always calls.
+        unsafe {
+            self.channels.start_copy(
+                &raw const self.descriptors[1] as u32,
+                &raw const self.descriptors[0] as u32,
+            )
+        };
+        self.state = State::PpaRunning;
+        Ok(())
+    }
+
     /// Waits for the last operation and returns the pixels for access by the CPU.
     ///
     /// The next operation then has to synchronize the cache for the whole image.
