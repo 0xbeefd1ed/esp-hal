@@ -182,6 +182,11 @@ impl<'d> ScanResults<'d> {
 
         Ok(this)
     }
+
+    /// Return at most `max` of the remaining APs.
+    pub(super) fn limit(&mut self, max: usize) {
+        self.remaining = self.remaining.min(max);
+    }
 }
 
 impl Iterator for ScanResults<'_> {
@@ -205,7 +210,13 @@ impl Iterator for ScanResults<'_> {
 
         Some(convert_ap_info(unsafe { record.assume_init_ref() }))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
 }
+
+impl ExactSizeIterator for ScanResults<'_> {}
 
 /// AP list on-drop guard.
 #[derive(Debug)]
