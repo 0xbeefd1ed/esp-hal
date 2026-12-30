@@ -377,7 +377,6 @@ impl Canvas<'_, '_> {
             writeback(self.image.data);
             self.state = State::Ppa;
         }
-        self.ppa.reset_blend_engine();
         configure_dma_channels(self.channels, DescriptorMode::Block);
         Ok(())
     }
@@ -393,14 +392,22 @@ impl Canvas<'_, '_> {
             self.ppa.reset();
             self.reset();
         } else {
-            self.channels.reset();
+            self.stop();
         }
         result
     }
 
-    /// Stops the channels and sets the options that are the same for all operations.
-    fn reset(&mut self) {
+    /// Resets the engine and the channels.
+    fn stop(&mut self) {
+        // For a fill of one pixel, the engine sends more data than the DMA takes. The engine has to
+        // stop first, or the channels receive the rest of it in the next operation.
+        self.ppa.reset_blend_engine();
         self.channels.reset();
+    }
+
+    /// Sets the options that are the same for all operations.
+    fn reset(&mut self) {
+        self.stop();
         let ppa = self.ppa.regs();
         ppa.blend_byte_order().reset();
         ppa.blend_fix_alpha().reset();

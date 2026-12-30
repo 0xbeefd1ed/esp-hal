@@ -3063,4 +3063,67 @@ mod tests {
             Error::UnsupportedMemoryRegion
         );
     }
+
+    // The engine sends more data than necessary for a fill of one pixel.
+    #[test]
+    fn test_paint_after_tiny_operation(mut ctx: Context) {
+        const SIZE: Size = Size {
+            width: 16,
+            height: 8,
+        };
+        const NEXT: Size = Size {
+            width: 6,
+            height: 3,
+        };
+        const WHITE: Rgb = Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+
+        let source: &'static mut [u8] = ctx.source;
+        source.fill(255);
+        let mask = Mask::new(source, SIZE).unwrap();
+        let mut painter = Painter::new(
+            ctx.ppa.reborrow(),
+            ctx.tx0.reborrow(),
+            ctx.tx1.reborrow(),
+            ctx.rx0.reborrow(),
+        );
+        let data = &mut ctx.destination[..SIZE.width * SIZE.height * 3];
+        for i in 0..5 * 3 * 4 {
+            let tiny = Size {
+                width: 1 + i % 5,
+                height: 1 + i / 5 % 3,
+            };
+            let [first_is_mask, next_is_mask] = [i / 15 & 1 != 0, i / 15 & 2 != 0];
+            painter
+                .paint(Image { data, size: SIZE }, |canvas| {
+                    canvas.fill(Offset::default(), SIZE, Rgb::default())?;
+                    for (offset, size, is_mask) in [
+                        (Offset { x: 1, y: 1 }, tiny, first_is_mask),
+                        (Offset { x: 8, y: 4 }, NEXT, next_is_mask),
+                    ] {
+                        if is_mask {
+                            canvas.draw_mask(offset, size, &mask, Offset::default(), WHITE)?;
+                        } else {
+                            canvas.fill(offset, size, WHITE)?;
+                        }
+                    }
+                    Ok::<(), Error>(())
+                })
+                .unwrap()
+                .unwrap();
+            for (i, pixel) in data.as_chunks::<3>().0.iter().enumerate() {
+                let (x, y) = (i % SIZE.width, i / SIZE.width);
+                let white = (1..1 + tiny.width).contains(&x) && (1..1 + tiny.height).contains(&y)
+                    || (8..8 + NEXT.width).contains(&x) && (4..4 + NEXT.height).contains(&y);
+                let expected = if white { [255; 3] } else { [0; 3] };
+                assert_eq!(
+                    pixel, &expected,
+                    "{tiny:?}, {first_is_mask}, {next_is_mask}: {x}, {y}"
+                );
+            }
+        }
+    }
 }
