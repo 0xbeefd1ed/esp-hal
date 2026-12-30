@@ -2095,6 +2095,9 @@ fn abort_transfer() {
     let r = SDHOST::regs();
     r.intmask().write(|w| unsafe { w.bits(idle_intmask()) });
     r.idinten().write(|w| unsafe { w.bits(0) });
+    // A canceled `wait_busy_async` leaves this set. The next write would then
+    // report the end of the busy state as a start-bit error.
+    r.cardthrctl().modify(|_, w| w.cardclrinten().clear_bit());
     disable_idmac();
     let _ = reset_transfer();
     TRANSFER.with(|ts| *ts = TransferState::IDLE);
