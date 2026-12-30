@@ -22,6 +22,7 @@ use crate::{
 
 pub mod blend;
 pub mod fill;
+pub mod paint;
 pub mod srm;
 
 const MAX_DIMENSION: usize = 0x3fff;

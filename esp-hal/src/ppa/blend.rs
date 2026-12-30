@@ -119,8 +119,8 @@ use crate::{
     peripherals::PPA,
 };
 
-const BLEND_BG_TX_TRIGGER: u8 = 2;
-const BLEND_FG_TX_TRIGGER: u8 = 3;
+pub(super) const BLEND_BG_TX_TRIGGER: u8 = 2;
+pub(super) const BLEND_FG_TX_TRIGGER: u8 = 3;
 const MAX_CLUT_ENTRIES: usize = 256;
 
 /// 24-bit RGB color value.
@@ -806,7 +806,10 @@ fn set_clut_mem_enabled(ppa: &crate::pac::ppa::RegisterBlock, enabled: bool) {
     });
 }
 
-fn configure_color_key(ppa: &crate::pac::ppa::RegisterBlock, color_key: Option<ColorKey>) {
+pub(super) fn configure_color_key(
+    ppa: &crate::pac::ppa::RegisterBlock,
+    color_key: Option<ColorKey>,
+) {
     // Setting the lower threshold above the upper threshold disables color keying for that layer.
     // See <https://github.com/espressif/esp-idf/blob/ce2100de51a4d9a372f26578fd2ee763ca4b1279/components/esp_driver_ppa/src/ppa_blend.c#L158-L168>.
     const DISABLED: ColorKeyRange = ColorKeyRange {

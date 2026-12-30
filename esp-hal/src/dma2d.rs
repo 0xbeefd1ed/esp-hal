@@ -198,6 +198,24 @@ impl<'d, const TX: usize> Channels<'d, TX> {
             .modify(|_, w| w.inlink_start_ch().set_bit());
     }
 
+    /// Connects and starts only the receive channel, for a peripheral that needs no input.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::start`].
+    #[inline]
+    pub(crate) unsafe fn start_rx(&mut self, rx_trigger: u8, rx_address: u32) {
+        let dma = DMA2D::regs();
+        let rx = self.rx.index();
+        dma.in_peri_sel_ch(rx)
+            .write(|w| unsafe { w.in_peri_sel_ch().bits(rx_trigger) });
+        compiler_fence(Ordering::SeqCst);
+        dma.in_link_addr_ch(rx)
+            .write(|w| unsafe { w.inlink_addr_ch().bits(rx_address) });
+        dma.in_link_conf_ch(rx)
+            .modify(|_, w| w.inlink_start_ch().set_bit());
+    }
+
     pub(crate) fn connect(&mut self, tx_triggers: [u8; TX], rx_trigger: u8) {
         let dma = DMA2D::regs();
         let (tx_channels, rx) = self.indices();

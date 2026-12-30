@@ -36,6 +36,7 @@ use esp_hal::{
             Rgb,
         },
         fill::{Color as FillColor, Fill, Output as FillOutput},
+        paint::{Image, Mask, Painter},
         srm::{Config, Input, Output, PixelFormat, Rotation, Srm},
     },
     timer::timg::TimerGroup,
@@ -2930,6 +2931,136 @@ mod tests {
                 BlendConfig::default().with_color_key(invalid_ck),
             ),
             Err(Error::InvalidConfig),
+        );
+    }
+
+    #[test]
+    fn test_paint(mut ctx: Context) {
+        const SIZE: Size = Size {
+            width: 32,
+            height: 16,
+        };
+        const PIXELS: usize = SIZE.width * SIZE.height;
+        const RED: Rgb = Rgb { r: 200, g: 0, b: 0 };
+        const BLUE: Rgb = Rgb { r: 0, g: 0, b: 200 };
+        const BLACK: [u8; 3] = [0; 3];
+        const SIZE_ONE: Size = Size {
+            width: 1,
+            height: 1,
+        };
+
+        // Every other pixel is opaque.
+        let letter_size = Size {
+            width: 7,
+            height: 5,
+        };
+        let source: &'static mut [u8] = ctx.source;
+        for (i, alpha) in source.iter_mut().enumerate() {
+            *alpha = if i % 2 == 0 { 255 } else { 0 };
+        }
+        let source: &'static [u8] = source;
+        let letter = Mask::new(source, letter_size).unwrap();
+
+        let mut painter = Painter::new(
+            ctx.ppa.reborrow(),
+            ctx.tx0.reborrow(),
+            ctx.tx1.reborrow(),
+            ctx.rx0.reborrow(),
+        );
+        let data = &mut ctx.destination[..PIXELS * 3];
+        data.fill(0xa5);
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                canvas.fill(Offset::default(), SIZE, Rgb::default())?;
+                canvas.fill(
+                    Offset { x: 1, y: 2 },
+                    Size {
+                        width: 3,
+                        height: 1,
+                    },
+                    RED,
+                )?;
+                // The CPU sees the operations before, and the PPA sees the changes of the CPU.
+                let pixels = canvas.pixels()?.as_chunks_mut::<3>().0;
+                assert_eq!(pixels[2 * SIZE.width + 1], [0, 0, 200]);
+                assert_eq!(pixels[2 * SIZE.width + 4], BLACK);
+                pixels[8 * SIZE.width + 10] = [1, 2, 3];
+                pixels[8 * SIZE.width + 11] = [1, 2, 3];
+                canvas.draw_mask(
+                    Offset { x: 10, y: 8 },
+                    Size {
+                        width: 6,
+                        height: 5,
+                    },
+                    &letter,
+                    Offset { x: 1, y: 0 },
+                    BLUE,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        for (i, pixel) in data.as_chunks::<3>().0.iter().enumerate() {
+            let (x, y) = (i % SIZE.width, i / SIZE.width);
+            let in_letter = (10..16).contains(&x) && (8..13).contains(&y);
+            let expected = match (x, y) {
+                (1..4, 2) => [0, 0, 200],
+                // The mask starts at its second column.
+                _ if in_letter && ((y - 8) * letter_size.width + x - 9) % 2 == 0 => [200, 0, 0],
+                (10, 8) => [1, 2, 3],
+                _ => BLACK,
+            };
+            assert_eq!(pixel, &expected, "pixel {x}, {y}");
+        }
+
+        // Many small operations directly after each other
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                for i in 0..5_000 {
+                    let offset = Offset {
+                        x: i % 25,
+                        y: i % 11,
+                    };
+                    canvas.fill(offset, SIZE_ONE, RED)?;
+                    canvas.draw_mask(offset, letter_size, &letter, Offset::default(), BLUE)?;
+                }
+                Ok::<(), Error>(())
+            })
+            .unwrap()
+            .unwrap();
+
+        // Outside the image or the mask
+        let outside = Offset { x: 30, y: 0 };
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                assert_eq!(
+                    canvas.fill(outside, letter_size, RED),
+                    Err(Error::InvalidSize)
+                );
+                assert_eq!(
+                    canvas.draw_mask(outside, letter_size, &letter, Offset::default(), RED),
+                    Err(Error::InvalidSize)
+                );
+                assert_eq!(
+                    canvas.draw_mask(
+                        Offset::default(),
+                        letter_size,
+                        &letter,
+                        Offset { x: 1, y: 0 },
+                        RED
+                    ),
+                    Err(Error::InvalidSize)
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            Mask::new(&source[..34], letter_size).unwrap_err(),
+            Error::InvalidSize
+        );
+        // The PPA cannot read constants from flash.
+        static IN_FLASH: [u8; 35] = [255; 35];
+        assert_eq!(
+            Mask::new(&IN_FLASH, letter_size).unwrap_err(),
+            Error::UnsupportedMemoryRegion
         );
     }
 }
