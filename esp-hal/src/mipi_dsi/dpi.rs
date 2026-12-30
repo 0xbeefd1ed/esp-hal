@@ -203,8 +203,12 @@ pub struct DsiDpi<'d> {
     _cpu_frequency_lock: CpuFrequencyLock,
     fb_ptrs: [*mut u8; MAX_FBS],
     fb_size: usize,
+    /// Bytes that the DMA reads for each frame. At most `fb_size`.
+    frame_size: usize,
     num_fbs: usize,
     current_fb: usize,
+    /// Where the frame of the last [`Self::commit`] starts in its frame buffer.
+    front_offset: usize,
     /// [`FRAMES_DONE`] at the last [`Self::commit`].
     commit_frame: u32,
     _phantom: PhantomData<&'d mut [u8]>,
@@ -229,6 +233,11 @@ impl<'d> DsiDpi<'d> {
         let num_fbs = framebuffers.len();
         debug_assert!((1..=MAX_FBS).contains(&num_fbs));
         let fb_size = framebuffers[0].len();
+        let frame_size = config.in_color_format.bits_per_pixel() as usize
+            * config.timing.h_active as usize
+            * config.timing.v_active as usize
+            / 8;
+        assert!(framebuffers.iter().all(|fb| fb.len() == fb_size) && frame_size <= fb_size);
 
         // ── DPI clock ──────────────────────────────────────────────────────
         // Compute the divider from the source frequency and the desired pixel
@@ -400,7 +409,7 @@ impl<'d> DsiDpi<'d> {
             let mut storage = storage.get_mut();
             for i in 0..NUM_LLIS {
                 let next = &raw const storage[(i + 1) % NUM_LLIS];
-                storage[i].configure(fb_ptrs[0] as u32, fb_size, next);
+                storage[i].configure(fb_ptrs[0] as u32, frame_size, next);
             }
 
             // Flush the LLI descriptors from CPU cache → SRAM so the DMA sees them.
@@ -426,8 +435,10 @@ impl<'d> DsiDpi<'d> {
             _cpu_frequency_lock: cpu_frequency_lock,
             fb_ptrs,
             fb_size,
+            frame_size,
             num_fbs,
             current_fb: 0,
+            front_offset: 0,
             commit_frame: FRAMES_DONE.load(atomic::Ordering::Acquire),
             _phantom: PhantomData,
         })
@@ -480,6 +491,20 @@ impl<'d> DsiDpi<'d> {
         unsafe { core::slice::from_raw_parts_mut(self.fb_ptrs[back], self.fb_size) }
     }
 
+    /// Returns the frame buffer on the display and, like [`Self::framebuffer_mut`],
+    /// the back buffer, to copy from the one to the other.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a single frame buffer.
+    pub fn framebuffers(&mut self) -> (&[u8], &mut [u8]) {
+        assert!(self.num_fbs > 1);
+        // SAFETY: These are two different buffers, and the DMA only reads.
+        let front =
+            unsafe { core::slice::from_raw_parts(self.fb_ptrs[self.current_fb], self.fb_size) };
+        (front, self.framebuffer_mut())
+    }
+
     /// Flips the back buffer to the display.
     ///
     /// Flushes the rendered back buffer from CPU cache to PSRAM, then updates
@@ -490,6 +515,20 @@ impl<'d> DsiDpi<'d> {
     /// interrupt handler, which fires after every frame block and keeps the
     /// DMA channel running indefinitely without software restarts.
     pub fn commit(&mut self) {
+        self.commit_at(0);
+    }
+
+    /// Like [`Self::commit`], for a frame that starts `offset` bytes into the back buffer.
+    ///
+    /// With frame buffers that are larger than a frame, this scrolls without redrawing: by lines,
+    /// or by pixels, where each line continues in the next one. The next frame can start
+    /// elsewhere.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `offset` is not a multiple of 8, or the frame does not fit in the buffer.
+    pub fn commit_at(&mut self, offset: usize) {
+        assert!(offset.is_multiple_of(8) && offset + self.frame_size <= self.fb_size);
         let back = (self.current_fb + 1) % self.num_fbs;
 
         // Flush back buffer: CPU cache → PSRAM.
@@ -500,7 +539,7 @@ impl<'d> DsiDpi<'d> {
         // Update sar_lo in every LLI to point at the new front buffer.
         // The DMA latches sar_lo at the start of each block, so an in-progress
         // block is unaffected; the new pixels appear on the next block boundary.
-        let src = self.fb_ptrs[back] as u32;
+        let src = self.fb_ptrs[back] as u32 + offset as u32;
         // The ISR runs only once for each frame, so write the LLIs back here.
         LLI_STORAGE.with(|storage| {
             let mut storage = storage.get_mut();
@@ -511,6 +550,7 @@ impl<'d> DsiDpi<'d> {
         });
 
         self.current_fb = back;
+        self.front_offset = offset;
         self.commit_frame = FRAMES_DONE.load(atomic::Ordering::Acquire);
     }
 
@@ -526,10 +566,10 @@ impl<'d> DsiDpi<'d> {
         if self.num_fbs < 2 {
             return true;
         }
-        let front = self.fb_ptrs[self.current_fb] as u32;
+        let front = self.fb_ptrs[self.current_fb] as u32 + self.front_offset as u32;
         // The address one past the previous buffer can equal the start of this
         // one, so only an address inside it shows that a block reads it.
-        let reading_front = front + 1..front + self.fb_size as u32;
+        let reading_front = front + 1..front + self.frame_size as u32;
         reading_front.contains(&self.channel.source_address())
             || FRAMES_DONE
                 .load(atomic::Ordering::Acquire)

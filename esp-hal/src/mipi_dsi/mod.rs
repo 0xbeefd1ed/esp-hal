@@ -325,9 +325,9 @@ impl<'d> MipiDsi<'d> {
     /// Consumes `self`; the returned [`DsiDpi`] keeps clocks enabled for the
     /// lifetime of the streaming session.
     ///
-    /// `framebuffers` must contain 1–3 slices, each of exactly
-    /// `h_active × v_active × bytes_per_pixel` bytes, 64-byte aligned, and
-    /// allocated from PSRAM.
+    /// `framebuffers` must contain 1–3 slices of the same length, 64-byte aligned, and
+    /// allocated from PSRAM. Each holds `h_active × v_active × bytes_per_pixel` bytes, or
+    /// more for [`DsiDpi::commit_at`](dpi::DsiDpi::commit_at).
     pub fn dpi(
         self,
         config: dpi::DpiConfig,
