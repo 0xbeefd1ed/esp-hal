@@ -420,7 +420,7 @@ fn announce_buffers(count: usize) {
 
 /// A packet from the host. The host can use the buffer again once this is dropped.
 pub struct ReceivedPacket<'a> {
-    data: *const u8,
+    data: *mut u8,
     len: usize,
     ring: &'a Ring,
     next: &'a mut usize,
@@ -432,6 +432,13 @@ impl Deref for ReceivedPacket<'_> {
     fn deref(&self) -> &[u8] {
         // SAFETY: the DMA initialized this part of the buffer, and does not own it until the drop.
         unsafe { slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl DerefMut for ReceivedPacket<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`, and nothing else has a reference to the buffer.
+        unsafe { slice::from_raw_parts_mut(self.data, self.len) }
     }
 }
 
