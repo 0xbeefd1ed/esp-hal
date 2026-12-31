@@ -95,9 +95,12 @@ an individual TWT can significantly lower power consumption, even at high transm
 use alloc::{borrow::ToOwned, collections::vec_deque::VecDeque, str, vec::Vec};
 use core::{
     fmt::{Debug, Write},
+    future::poll_fn,
     marker::PhantomData,
     mem::MaybeUninit,
+    ops::Deref,
     ptr::addr_of,
+    task::Poll,
 };
 
 use docsplay::Display;
@@ -1657,6 +1660,10 @@ mod private {
     }
 
     impl PacketBuffer {
+        pub fn as_slice(&self) -> &[u8] {
+            unsafe { core::slice::from_raw_parts(self.buffer as *const u8, self.len as usize) }
+        }
+
         pub fn as_slice_mut(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(self.buffer as *mut u8, self.len as usize) }
         }
@@ -1893,6 +1900,22 @@ impl Interface {
         self.mode.mac_address()
     }
 
+    /// Splits the interface, so that different tasks can send and receive frames without a network
+    /// stack.
+    #[instability::unstable]
+    pub fn split(&mut self) -> (FrameSender<'_>, FrameReceiver<'_>) {
+        (
+            FrameSender {
+                mode: self.mode,
+                _interface: PhantomData,
+            },
+            FrameReceiver {
+                mode: self.mode,
+                _interface: PhantomData,
+            },
+        )
+    }
+
     #[doc(hidden)]
     /// Receives data from the Wi-Fi device.
     pub fn receive(&mut self) -> Option<(WifiRxToken, WifiTxToken)> {
@@ -1914,6 +1937,86 @@ impl Drop for Interface {
             InterfaceType::AccessPoint => AP_BIT,
         };
         release(bit);
+    }
+}
+
+/// Sends Ethernet frames, see [`Interface::split`].
+#[instability::unstable]
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FrameSender<'a> {
+    mode: InterfaceType,
+    _interface: PhantomData<&'a mut Interface>,
+}
+
+impl FrameSender<'_> {
+    /// Sends a frame, once there is room in the TX queue. Drops the frame if the link is down.
+    ///
+    /// The Wi-Fi driver copies the frame, so the caller can use the memory again after this
+    /// returns. The frame can be up to `ESP_RADIO_CONFIG_WIFI_MTU` bytes long.
+    #[instability::unstable]
+    pub async fn send(&mut self, frame: &mut [u8]) {
+        let link_state = poll_fn(|cx| {
+            self.mode.register_transmit_waker(cx.waker());
+            self.mode.register_link_state_waker(cx.waker());
+            let link_state = self.mode.link_state();
+            if link_state == LinkState::Down || self.mode.can_send() {
+                Poll::Ready(link_state)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        if link_state == LinkState::Up {
+            self.mode.increase_in_flight_counter();
+            esp_wifi_send_data(self.mode, frame);
+        }
+    }
+}
+
+/// Receives Ethernet frames, see [`Interface::split`].
+#[instability::unstable]
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct FrameReceiver<'a> {
+    mode: InterfaceType,
+    _interface: PhantomData<&'a mut Interface>,
+}
+
+impl FrameReceiver<'_> {
+    /// Waits for a frame.
+    ///
+    /// ## Cancellation Safety
+    ///
+    /// No frame is lost if the future is dropped.
+    #[instability::unstable]
+    pub async fn receive(&mut self) -> ReceivedFrame {
+        poll_fn(|cx| {
+            self.mode.data_queue_rx().with(|queue| {
+                queue.register_waker(cx.waker());
+                match queue.pop_front() {
+                    Some(packet) => Poll::Ready(ReceivedFrame(packet)),
+                    None => Poll::Pending,
+                }
+            })
+        })
+        .await
+    }
+}
+
+/// A received Ethernet frame. The Wi-Fi driver can use its buffer again once this is dropped.
+///
+/// Do not drop this in a critical section.
+#[instability::unstable]
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ReceivedFrame(PacketBuffer);
+
+impl Deref for ReceivedFrame {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
     }
 }
 
