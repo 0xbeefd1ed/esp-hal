@@ -4058,11 +4058,15 @@ ignored."
 
     /// Subscribe to events.
     ///
+    /// The subscriber does not borrow the controller, so it can stay subscribed during a scan or while
+    /// connecting. It has to read the events in time: while the internal event channel is full, new
+    /// events are lost for every subscriber.
+    ///
     /// # Errors
     /// This returns [WifiError::Other] if no more subscriptions are available.
     /// Consider increasing the internal event channel subscriber count in this case.
     #[instability::unstable]
-    pub fn subscribe<'a>(&'a self) -> Result<event::EventSubscriber<'a>, WifiError> {
+    pub fn subscribe(&self) -> Result<event::EventSubscriber<'static>, WifiError> {
         if let Ok(subscriber) = EVENT_CHANNEL.subscriber() {
             return Ok(event::EventSubscriber::new(subscriber));
         }
