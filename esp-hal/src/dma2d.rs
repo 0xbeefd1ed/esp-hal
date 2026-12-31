@@ -198,6 +198,54 @@ impl<'d, const TX: usize> Channels<'d, TX> {
             .modify(|_, w| w.inlink_start_ch().set_bit());
     }
 
+    /// Starts a transfer from the first transmit channel directly to the receive channel, without a
+    /// peripheral.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::start`].
+    #[inline]
+    pub(crate) unsafe fn start_copy(&mut self, tx_address: u32, rx_address: u32) {
+        // The hardware ignores the trigger, but it must not belong to a peripheral.
+        const NO_PERIPHERAL: u8 = 4;
+
+        let dma = DMA2D::regs();
+        let (tx, rx) = (self.tx[0].index(), self.rx.index());
+        dma.in_conf0_ch(rx)
+            .modify(|_, w| w.in_mem_trans_en_ch().set_bit());
+        dma.out_peri_sel_ch(tx)
+            .write(|w| unsafe { w.out_peri_sel_ch().bits(NO_PERIPHERAL) });
+        dma.in_peri_sel_ch(rx)
+            .write(|w| unsafe { w.in_peri_sel_ch().bits(NO_PERIPHERAL) });
+        compiler_fence(Ordering::SeqCst);
+        dma.out_link_addr_ch(tx)
+            .write(|w| unsafe { w.outlink_addr_ch().bits(tx_address) });
+        dma.in_link_addr_ch(rx)
+            .write(|w| unsafe { w.inlink_addr_ch().bits(rx_address) });
+        dma.in_link_conf_ch(rx)
+            .modify(|_, w| w.inlink_start_ch().set_bit());
+        dma.out_link_conf_ch(tx)
+            .modify(|_, w| w.outlink_start_ch().set_bit());
+    }
+
+    /// Connects and starts only the receive channel, for a peripheral that needs no input.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::start`].
+    #[inline]
+    pub(crate) unsafe fn start_rx(&mut self, rx_trigger: u8, rx_address: u32) {
+        let dma = DMA2D::regs();
+        let rx = self.rx.index();
+        dma.in_peri_sel_ch(rx)
+            .write(|w| unsafe { w.in_peri_sel_ch().bits(rx_trigger) });
+        compiler_fence(Ordering::SeqCst);
+        dma.in_link_addr_ch(rx)
+            .write(|w| unsafe { w.inlink_addr_ch().bits(rx_address) });
+        dma.in_link_conf_ch(rx)
+            .modify(|_, w| w.inlink_start_ch().set_bit());
+    }
+
     pub(crate) fn connect(&mut self, tx_triggers: [u8; TX], rx_trigger: u8) {
         let dma = DMA2D::regs();
         let (tx_channels, rx) = self.indices();

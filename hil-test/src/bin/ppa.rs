@@ -21,16 +21,22 @@ use esp_hal::{
         Rgb2Gray,
         Size,
         blend::{
+            Argb,
             Background,
             BackgroundFormat,
             Blend,
+            ColorKey,
+            ColorKeyMatchOutput,
+            ColorKeyRange,
             Config as BlendConfig,
             Foreground,
             ForegroundFormat,
             Output as BlendOutput,
             OutputFormat as BlendOutputFormat,
+            Rgb,
         },
         fill::{Color as FillColor, Fill, Output as FillOutput},
+        paint::{Image, Mask, Painter},
         srm::{Config, Input, Output, PixelFormat, Rotation, Srm},
     },
     timer::timg::TimerGroup,
@@ -2469,6 +2475,754 @@ mod tests {
                 ),
                 Err(Error::InvalidConfig),
             );
+        }
+    }
+
+    #[test]
+    fn test_blend_masks_clut_and_color_key(mut ctx: Context) {
+        let mut blend = Blend::new(
+            ctx.ppa.reborrow(),
+            ctx.tx0.reborrow(),
+            ctx.tx1.reborrow(),
+            ctx.rx0.reborrow(),
+        );
+        let size = Size {
+            width: 16,
+            height: 8,
+        };
+        let pixels = size.width * size.height;
+        let run_full = |blend: &mut Blend<'_, Blocking>,
+                        bg: (&[u8], BackgroundFormat),
+                        fg: (&[u8], ForegroundFormat),
+                        out: (&mut [u8], BlendOutputFormat),
+                        config: BlendConfig| {
+            blend.run(
+                Background {
+                    data: bg.0,
+                    size,
+                    format: bg.1,
+                    offset: Offset::default(),
+                },
+                Foreground {
+                    data: fg.0,
+                    size,
+                    format: fg.1,
+                    offset: Offset::default(),
+                },
+                BlendOutput {
+                    data: out.0,
+                    size,
+                    format: out.1,
+                    offset: Offset::default(),
+                },
+                size,
+                config,
+            )
+        };
+
+        // 1. A8 and A4 alpha masks with fixed foreground RGB over RGB888 background.
+        let (bg_rgb, rest) = ctx.source.split_at_mut(pixels * 3);
+        let fg_a8 = &mut rest[..pixels];
+        bg_rgb.as_chunks_mut::<3>().0.fill([200, 0, 0]); // B=200, G=0, R=0
+        for (i, alpha) in fg_a8.iter_mut().enumerate() {
+            *alpha = if i % 2 == 0 { 255 } else { 0 };
+        }
+        let dst_rgb = &mut ctx.destination[..(pixels * 3).next_multiple_of(SRAM_ALIGNMENT)];
+        let fixed_rgb = Rgb {
+            r: 240,
+            g: 120,
+            b: 0,
+        };
+        dst_rgb.fill(0xa5);
+        run_full(
+            &mut blend,
+            (bg_rgb, BackgroundFormat::Rgb888),
+            (fg_a8, ForegroundFormat::A8),
+            (dst_rgb, BlendOutputFormat::Rgb888),
+            BlendConfig::default().with_foreground_fixed_rgb(fixed_rgb),
+        )
+        .unwrap();
+        for (i, px) in dst_rgb[..pixels * 3].as_chunks::<3>().0.iter().enumerate() {
+            let expected = if i % 2 == 0 {
+                [0, 120, 240]
+            } else {
+                [200, 0, 0]
+            };
+            assert_eq!(px, &expected, "A8 pixel {i}: {px:?}");
+        }
+
+        // A4: two 4-bit alpha values per byte (even pixel in low nibble, odd in high nibble),
+        // expanded to 8-bit by zero-filling the low 4 bits (0xf -> 240, 0x0 -> 0).
+        let fg_a4 = &mut rest[..pixels / 2];
+        fg_a4.fill(0x0f);
+        dst_rgb.fill(0xa5);
+        run_full(
+            &mut blend,
+            (bg_rgb, BackgroundFormat::Rgb888),
+            (fg_a4, ForegroundFormat::A4),
+            (dst_rgb, BlendOutputFormat::Rgb888),
+            BlendConfig::default().with_foreground_fixed_rgb(fixed_rgb),
+        )
+        .unwrap();
+        for (i, px) in dst_rgb[..pixels * 3].as_chunks::<3>().0.iter().enumerate() {
+            // Even pixel: alpha 0xf -> 240 blends BG [200, 0, 0] and FG [0, 120, 240] to
+            // [12, 112, 225]. Odd pixel: alpha 0 keeps BG [200, 0, 0].
+            let expected = if i % 2 == 0 {
+                [12, 112, 225]
+            } else {
+                [200, 0, 0]
+            };
+            assert!(
+                px[0].abs_diff(expected[0]) <= 2
+                    && px[1].abs_diff(expected[1]) <= 2
+                    && px[2].abs_diff(expected[2]) <= 2,
+                "A4 pixel {i}: {px:?} (expected {expected:?})",
+            );
+        }
+        assert_eq!(
+            ForegroundFormat::A4.buffer_len(Size {
+                width: 3,
+                height: 2,
+            }),
+            None,
+        );
+        assert_eq!(
+            blend.run(
+                Background {
+                    data: bg_rgb,
+                    size,
+                    format: BackgroundFormat::Rgb888,
+                    offset: Offset::default(),
+                },
+                Foreground {
+                    data: fg_a4,
+                    size,
+                    format: ForegroundFormat::A4,
+                    offset: Offset { x: 1, y: 0 },
+                },
+                BlendOutput {
+                    data: dst_rgb,
+                    size,
+                    format: BlendOutputFormat::Rgb888,
+                    offset: Offset::default(),
+                },
+                Size {
+                    width: 4,
+                    height: 4,
+                },
+                BlendConfig::default(),
+            ),
+            Err(Error::InvalidSize),
+        );
+
+        // 2. L4/L8 CLUTs: validation, loading, persistence across runs, tail zeroing, and clear.
+        let dst_argb = &mut ctx.destination[..(pixels * 4).next_multiple_of(SRAM_ALIGNMENT)];
+        let (bg_l4, rest) = ctx.source.split_at_mut(pixels / 2);
+        let fg_l8 = &mut rest[..pixels];
+        bg_l4.fill(0x21); // even pixel = index 1 (low nibble), odd pixel = index 2 (high nibble)
+        for (i, idx) in fg_l8.iter_mut().enumerate() {
+            // Expose both low (i % 4 == 0) and high (i % 4 == 1) BG nibbles through transparent FG.
+            *idx = if i % 4 < 2 { 3 } else { 2 };
+        }
+
+        // Unloaded CLUTs and out-of-range CLUT lengths rejected.
+        assert_eq!(blend.set_background_clut(&[]), Err(Error::InvalidConfig));
+        assert_eq!(
+            blend.set_foreground_clut(&[Argb::default(); 257]),
+            Err(Error::InvalidConfig),
+        );
+        assert_eq!(
+            run_full(
+                &mut blend,
+                (bg_l4, BackgroundFormat::L4),
+                (fg_l8, ForegroundFormat::L8),
+                (dst_argb, BlendOutputFormat::Argb8888),
+                BlendConfig::default(),
+            ),
+            Err(Error::InvalidConfig),
+        );
+
+        let bg_palette = [
+            Argb::default(),
+            Argb {
+                a: 0xff,
+                r: 0x10,
+                g: 0x20,
+                b: 0x30,
+            },
+            Argb {
+                a: 0xff,
+                r: 0x70,
+                g: 0x80,
+                b: 0x90,
+            },
+        ];
+        let fg_palette = [
+            Argb::default(),
+            Argb::default(),
+            Argb {
+                a: 0xff,
+                r: 0xaa,
+                g: 0xbb,
+                b: 0xcc,
+            },
+            Argb::default(), // transparent
+        ];
+        blend.set_background_clut(&bg_palette).unwrap();
+        // FG CLUT is still unloaded while BG CLUT is loaded.
+        assert_eq!(
+            run_full(
+                &mut blend,
+                (bg_l4, BackgroundFormat::L4),
+                (fg_l8, ForegroundFormat::L8),
+                (dst_argb, BlendOutputFormat::Argb8888),
+                BlendConfig::default(),
+            ),
+            Err(Error::InvalidConfig),
+        );
+        blend.set_foreground_clut(&fg_palette).unwrap();
+
+        dst_argb.fill(0xa5);
+        run_full(
+            &mut blend,
+            (bg_l4, BackgroundFormat::L4),
+            (fg_l8, ForegroundFormat::L8),
+            (dst_argb, BlendOutputFormat::Argb8888),
+            BlendConfig::default(),
+        )
+        .unwrap();
+        for (i, px) in dst_argb[..pixels * 4].as_chunks::<4>().0.iter().enumerate() {
+            let expected = match i % 4 {
+                0 => [0x30, 0x20, 0x10, 0xff], // BG low nibble (index 1)
+                1 => [0x90, 0x80, 0x70, 0xff], // BG high nibble (index 2)
+                _ => [0xcc, 0xbb, 0xaa, 0xff], // opaque FG index 2
+            };
+            assert_eq!(px, &expected, "CLUT run 1 pixel {i}: {px:?}");
+        }
+
+        // Second run without reloading CLUTs verifies palette persistence and L4 low/high nibbles
+        // with L8 BG + L4 FG.
+        let (bg_l8, rest) = ctx.source.split_at_mut(pixels);
+        let fg_l4 = &mut rest[..pixels / 2];
+        bg_l8.fill(1);
+        fg_l4.fill(0x32); // even=2 (opaque), odd=3 (transparent)
+        dst_argb.fill(0xa5);
+        run_full(
+            &mut blend,
+            (bg_l8, BackgroundFormat::L8),
+            (fg_l4, ForegroundFormat::L4),
+            (dst_argb, BlendOutputFormat::Argb8888),
+            BlendConfig::default(),
+        )
+        .unwrap();
+        for (i, px) in dst_argb[..pixels * 4].as_chunks::<4>().0.iter().enumerate() {
+            let expected = if i % 2 == 0 {
+                [0xcc, 0xbb, 0xaa, 0xff]
+            } else {
+                [0x30, 0x20, 0x10, 0xff]
+            };
+            assert_eq!(px, &expected, "CLUT run 2 pixel {i}: {px:?}");
+        }
+
+        // Overwriting BG CLUT with a shorter slice clears stale trailing entries (index 2 -> 0).
+        blend.set_background_clut(&bg_palette[..2]).unwrap();
+        bg_l8.fill(2);
+        fg_l4.fill(0x33); // all transparent
+        dst_argb.fill(0xa5);
+        run_full(
+            &mut blend,
+            (bg_l8, BackgroundFormat::L8),
+            (fg_l4, ForegroundFormat::L4),
+            (dst_argb, BlendOutputFormat::Argb8888),
+            BlendConfig::default(),
+        )
+        .unwrap();
+        for (i, px) in dst_argb[..pixels * 4].as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(px, &[0, 0, 0, 0], "CLUT zeroed tail pixel {i}: {px:?}");
+        }
+
+        // Clearing CLUTs invalidates subsequent indexed runs, and swaps remain rejected.
+        assert_eq!(
+            run_full(
+                &mut blend,
+                (bg_l8, BackgroundFormat::L8),
+                (fg_l4, ForegroundFormat::L4),
+                (dst_argb, BlendOutputFormat::Argb8888),
+                BlendConfig::default().with_background_rgb_swap(true),
+            ),
+            Err(Error::InvalidConfig),
+        );
+        // Clearing only FG leaves BG CLUT loaded; clearing both rejects indexed BG too.
+        blend.clear_foreground_clut();
+        bg_l8.fill(1);
+        run_full(
+            &mut blend,
+            (bg_l8, BackgroundFormat::L8),
+            (fg_l4, ForegroundFormat::A4),
+            (dst_argb, BlendOutputFormat::Argb8888),
+            BlendConfig::default().with_foreground_alpha_update(AlphaUpdate::Replace(0)),
+        )
+        .unwrap();
+        assert_eq!(&dst_argb[..4], &[0x30, 0x20, 0x10, 0xff]);
+        assert_eq!(
+            run_full(
+                &mut blend,
+                (bg_l8, BackgroundFormat::L8),
+                (fg_l4, ForegroundFormat::L4),
+                (dst_argb, BlendOutputFormat::Argb8888),
+                BlendConfig::default(),
+            ),
+            Err(Error::InvalidConfig),
+        );
+        blend.clear_background_clut();
+        assert_eq!(
+            run_full(
+                &mut blend,
+                (bg_l8, BackgroundFormat::L8),
+                (fg_l4, ForegroundFormat::A4),
+                (dst_argb, BlendOutputFormat::Argb8888),
+                BlendConfig::default(),
+            ),
+            Err(Error::InvalidConfig),
+        );
+
+        // 3. Color keying: all four match cases, both ColorKeyMatchOutput modes, and next-run
+        //    reset.
+        let (bg_ck, rest) = ctx.source.split_at_mut(pixels * 3);
+        let fg_ck = &mut rest[..pixels * 3];
+        let bg_key = [250u8, 0, 0]; // B=250 (in BG range)
+        let bg_other = [20u8, 40, 60];
+        let fg_key = [0u8, 250, 0]; // G=250 (in FG range)
+        let fg_other = [0u8, 0, 200]; // R=200
+        for (i, (bg_px, fg_px)) in bg_ck
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(fg_ck.as_chunks_mut::<3>().0.iter_mut())
+            .enumerate()
+        {
+            match i % 4 {
+                0 => {
+                    *bg_px = bg_other;
+                    *fg_px = fg_other;
+                }
+                1 => {
+                    *bg_px = bg_other;
+                    *fg_px = fg_key;
+                }
+                2 => {
+                    *bg_px = bg_key;
+                    *fg_px = fg_other;
+                }
+                _ => {
+                    *bg_px = bg_key;
+                    *fg_px = fg_key;
+                }
+            }
+        }
+        let default_color = Rgb {
+            r: 12,
+            g: 34,
+            b: 56,
+        };
+        let ck_base = ColorKey::default()
+            .with_background_range(ColorKeyRange {
+                low: Rgb { r: 0, g: 0, b: 245 },
+                high: Rgb { r: 5, g: 5, b: 255 },
+            })
+            .with_foreground_range(ColorKeyRange {
+                low: Rgb { r: 0, g: 245, b: 0 },
+                high: Rgb { r: 5, g: 255, b: 5 },
+            })
+            .with_default_color(default_color);
+        let dst_ck = &mut ctx.destination[..(pixels * 3).next_multiple_of(SRAM_ALIGNMENT)];
+        for mode in [
+            ColorKeyMatchOutput::Background,
+            ColorKeyMatchOutput::Foreground,
+        ] {
+            dst_ck.fill(0xa5);
+            run_full(
+                &mut blend,
+                (bg_ck, BackgroundFormat::Rgb888),
+                (fg_ck, ForegroundFormat::Rgb888),
+                (dst_ck, BlendOutputFormat::Rgb888),
+                BlendConfig::default()
+                    .with_foreground_alpha_update(AlphaUpdate::Replace(128))
+                    .with_color_key(ck_base.with_background_match_output(mode)),
+            )
+            .unwrap();
+            for (i, px) in dst_ck[..pixels * 3].as_chunks::<3>().0.iter().enumerate() {
+                match i % 4 {
+                    0 => {
+                        // Neither matches: ~50% blend of bg_other [20, 40, 60] and fg_other [0, 0,
+                        // 200].
+                        assert!(
+                            px[0].abs_diff(10) <= 2
+                                && px[1].abs_diff(20) <= 2
+                                && px[2].abs_diff(130) <= 2,
+                            "ck {mode:?} blend pixel {i}: {px:?}",
+                        );
+                    }
+                    1 => assert_eq!(px, &bg_other, "ck {mode:?} fg-match pixel {i}"),
+                    2 => {
+                        let expected = match mode {
+                            ColorKeyMatchOutput::Background => bg_key,
+                            ColorKeyMatchOutput::Foreground => fg_other,
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(px, &expected, "ck {mode:?} bg-match pixel {i}");
+                    }
+                    _ => assert_eq!(px, &[56, 34, 12], "ck {mode:?} both-match pixel {i}"),
+                }
+            }
+        }
+
+        // FG-only color keying (background_range = None) treats all BG pixels as non-matching.
+        dst_ck.fill(0xa5);
+        run_full(
+            &mut blend,
+            (bg_ck, BackgroundFormat::Rgb888),
+            (fg_ck, ForegroundFormat::Rgb888),
+            (dst_ck, BlendOutputFormat::Rgb888),
+            BlendConfig::default().with_color_key(ColorKey::default().with_foreground_range(
+                ColorKeyRange {
+                    low: Rgb { r: 0, g: 245, b: 0 },
+                    high: Rgb { r: 5, g: 255, b: 5 },
+                },
+            )),
+        )
+        .unwrap();
+        for (i, px) in dst_ck[..pixels * 3].as_chunks::<3>().0.iter().enumerate() {
+            let expected = match i % 4 {
+                0 | 2 => fg_other, // FG does not match -> opaque FG
+                1 => bg_other,     // FG matches -> BG
+                _ => bg_key,       // FG matches, BG keying disabled -> BG (not default_color)
+            };
+            assert_eq!(px, &expected, "fg-only ck pixel {i}");
+        }
+
+        // Next run with color_key = None disables hardware color keying cleanly.
+        dst_ck.fill(0xa5);
+        run_full(
+            &mut blend,
+            (bg_ck, BackgroundFormat::Rgb888),
+            (fg_ck, ForegroundFormat::Rgb888),
+            (dst_ck, BlendOutputFormat::Rgb888),
+            BlendConfig::default().with_foreground_alpha_update(AlphaUpdate::Replace(255)),
+        )
+        .unwrap();
+        assert_eq!(dst_ck[..pixels * 3], fg_ck[..pixels * 3]);
+
+        // Inverted color-key threshold rejected.
+        let invalid_ck = ColorKey::default().with_foreground_range(ColorKeyRange {
+            low: Rgb { r: 10, g: 0, b: 0 },
+            high: Rgb {
+                r: 5,
+                g: 255,
+                b: 255,
+            },
+        });
+        assert_eq!(
+            run_full(
+                &mut blend,
+                (bg_ck, BackgroundFormat::Rgb888),
+                (fg_ck, ForegroundFormat::Rgb888),
+                (dst_ck, BlendOutputFormat::Rgb888),
+                BlendConfig::default().with_color_key(invalid_ck),
+            ),
+            Err(Error::InvalidConfig),
+        );
+    }
+
+    #[test]
+    fn test_paint(mut ctx: Context) {
+        const SIZE: Size = Size {
+            width: 32,
+            height: 16,
+        };
+        const PIXELS: usize = SIZE.width * SIZE.height;
+        const RED: Rgb = Rgb { r: 200, g: 0, b: 0 };
+        const BLUE: Rgb = Rgb { r: 0, g: 0, b: 200 };
+        const BLACK: [u8; 3] = [0; 3];
+        const SIZE_ONE: Size = Size {
+            width: 1,
+            height: 1,
+        };
+
+        // Every other pixel is opaque.
+        let letter_size = Size {
+            width: 7,
+            height: 5,
+        };
+        let source: &'static mut [u8] = ctx.source;
+        for (i, alpha) in source.iter_mut().enumerate() {
+            *alpha = if i % 2 == 0 { 255 } else { 0 };
+        }
+        let source: &'static [u8] = source;
+        let letter = Mask::new(source, letter_size).unwrap();
+
+        let mut painter = Painter::new(
+            ctx.ppa.reborrow(),
+            ctx.tx0.reborrow(),
+            ctx.tx1.reborrow(),
+            ctx.rx0.reborrow(),
+        );
+        let data = &mut ctx.destination[..PIXELS * 3];
+        data.fill(0xa5);
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                canvas.fill(Offset::default(), SIZE, Rgb::default())?;
+                canvas.fill(
+                    Offset { x: 1, y: 2 },
+                    Size {
+                        width: 3,
+                        height: 1,
+                    },
+                    RED,
+                )?;
+                // The CPU sees the operations before, and the PPA sees the changes of the CPU.
+                let pixels = canvas.pixels()?.as_chunks_mut::<3>().0;
+                assert_eq!(pixels[2 * SIZE.width + 1], [0, 0, 200]);
+                assert_eq!(pixels[2 * SIZE.width + 4], BLACK);
+                pixels[8 * SIZE.width + 10] = [1, 2, 3];
+                pixels[8 * SIZE.width + 11] = [1, 2, 3];
+                canvas.draw_mask(
+                    Offset { x: 10, y: 8 },
+                    Size {
+                        width: 6,
+                        height: 5,
+                    },
+                    &letter,
+                    Offset { x: 1, y: 0 },
+                    BLUE,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        for (i, pixel) in data.as_chunks::<3>().0.iter().enumerate() {
+            let (x, y) = (i % SIZE.width, i / SIZE.width);
+            let in_letter = (10..16).contains(&x) && (8..13).contains(&y);
+            let expected = match (x, y) {
+                (1..4, 2) => [0, 0, 200],
+                // The mask starts at its second column.
+                _ if in_letter && ((y - 8) * letter_size.width + x - 9) % 2 == 0 => [200, 0, 0],
+                (10, 8) => [1, 2, 3],
+                _ => BLACK,
+            };
+            assert_eq!(pixel, &expected, "pixel {x}, {y}");
+        }
+
+        // Many small operations directly after each other
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                for i in 0..5_000 {
+                    let offset = Offset {
+                        x: i % 25,
+                        y: i % 11,
+                    };
+                    canvas.fill(offset, SIZE_ONE, RED)?;
+                    canvas.draw_mask(offset, letter_size, &letter, Offset::default(), BLUE)?;
+                }
+                Ok::<(), Error>(())
+            })
+            .unwrap()
+            .unwrap();
+
+        // Outside the image or the mask
+        let outside = Offset { x: 30, y: 0 };
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                assert_eq!(
+                    canvas.fill(outside, letter_size, RED),
+                    Err(Error::InvalidSize)
+                );
+                assert_eq!(
+                    canvas.draw_mask(outside, letter_size, &letter, Offset::default(), RED),
+                    Err(Error::InvalidSize)
+                );
+                assert_eq!(
+                    canvas.draw_mask(
+                        Offset::default(),
+                        letter_size,
+                        &letter,
+                        Offset { x: 1, y: 0 },
+                        RED
+                    ),
+                    Err(Error::InvalidSize)
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            Mask::new(&source[..34], letter_size).unwrap_err(),
+            Error::InvalidSize
+        );
+        // The PPA cannot read constants from flash.
+        static IN_FLASH: [u8; 35] = [255; 35];
+        assert_eq!(
+            Mask::new(&IN_FLASH, letter_size).unwrap_err(),
+            Error::UnsupportedMemoryRegion
+        );
+    }
+    #[test]
+    fn test_paint_copy(mut ctx: Context) {
+        const SIZE: Size = Size {
+            width: 32,
+            height: 24,
+        };
+        const GRAY: Rgb = Rgb {
+            r: 100,
+            g: 100,
+            b: 100,
+        };
+
+        let mut painter = Painter::new(
+            ctx.ppa.reborrow(),
+            ctx.tx0.reborrow(),
+            ctx.tx1.reborrow(),
+            ctx.rx0.reborrow(),
+        );
+        let data = &mut ctx.destination[..SIZE.width * SIZE.height * 3];
+        let from = Offset { x: 2, y: 1 };
+        for i in 0..12 * 9 {
+            let size = Size {
+                width: 1 + i % 12,
+                height: 1 + i / 12,
+            };
+            // To the right, and then both down. The fill checks that other operations still work.
+            let (right, below) = (
+                Offset {
+                    x: from.x + size.width,
+                    y: from.y,
+                },
+                Offset {
+                    x: from.x,
+                    y: from.y + size.height,
+                },
+            );
+            painter
+                .paint(Image { data, size: SIZE }, |canvas| {
+                    for (i, pixel) in canvas
+                        .pixels()?
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *pixel = [(i % SIZE.width) as u8, (i / SIZE.width) as u8, 7];
+                    }
+                    canvas.copy(from, right, size)?;
+                    let both = Size {
+                        width: 2 * size.width,
+                        height: size.height,
+                    };
+                    canvas.copy(from, below, both)?;
+                    canvas.fill(
+                        Offset { x: 30, y: 20 },
+                        Size {
+                            width: 2,
+                            height: 3,
+                        },
+                        GRAY,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            for (i, pixel) in data.as_chunks::<3>().0.iter().enumerate() {
+                let (x, y) = (i % SIZE.width, i / SIZE.width);
+                let copied = (from.x..from.x + 2 * size.width).contains(&x)
+                    && (from.y..from.y + 2 * size.height).contains(&y);
+                let expected = if copied {
+                    let x = from.x + (x - from.x) % size.width;
+                    let y = from.y + (y - from.y) % size.height;
+                    [x as u8, y as u8, 7]
+                } else if x >= 30 && (20..23).contains(&y) {
+                    [100; 3]
+                } else {
+                    [x as u8, y as u8, 7]
+                };
+                assert_eq!(pixel, &expected, "{size:?}: {x}, {y}");
+            }
+        }
+
+        painter
+            .paint(Image { data, size: SIZE }, |canvas| {
+                let size = Size {
+                    width: 4,
+                    height: 4,
+                };
+                let outside = Offset { x: 29, y: 0 };
+                assert_eq!(
+                    canvas.copy(outside, Offset::default(), size),
+                    Err(Error::InvalidSize)
+                );
+                assert_eq!(
+                    canvas.copy(Offset::default(), outside, size),
+                    Err(Error::InvalidSize)
+                );
+            })
+            .unwrap();
+    }
+
+    // The engine sends more data than necessary for a fill of one pixel.
+    #[test]
+    fn test_paint_after_tiny_operation(mut ctx: Context) {
+        const SIZE: Size = Size {
+            width: 16,
+            height: 8,
+        };
+        const NEXT: Size = Size {
+            width: 6,
+            height: 3,
+        };
+        const WHITE: Rgb = Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+
+        let source: &'static mut [u8] = ctx.source;
+        source.fill(255);
+        let mask = Mask::new(source, SIZE).unwrap();
+        let mut painter = Painter::new(
+            ctx.ppa.reborrow(),
+            ctx.tx0.reborrow(),
+            ctx.tx1.reborrow(),
+            ctx.rx0.reborrow(),
+        );
+        let data = &mut ctx.destination[..SIZE.width * SIZE.height * 3];
+        for i in 0..5 * 3 * 4 {
+            let tiny = Size {
+                width: 1 + i % 5,
+                height: 1 + i / 5 % 3,
+            };
+            let [first_is_mask, next_is_mask] = [i / 15 & 1 != 0, i / 15 & 2 != 0];
+            painter
+                .paint(Image { data, size: SIZE }, |canvas| {
+                    canvas.fill(Offset::default(), SIZE, Rgb::default())?;
+                    for (offset, size, is_mask) in [
+                        (Offset { x: 1, y: 1 }, tiny, first_is_mask),
+                        (Offset { x: 8, y: 4 }, NEXT, next_is_mask),
+                    ] {
+                        if is_mask {
+                            canvas.draw_mask(offset, size, &mask, Offset::default(), WHITE)?;
+                        } else {
+                            canvas.fill(offset, size, WHITE)?;
+                        }
+                    }
+                    Ok::<(), Error>(())
+                })
+                .unwrap()
+                .unwrap();
+            for (i, pixel) in data.as_chunks::<3>().0.iter().enumerate() {
+                let (x, y) = (i % SIZE.width, i / SIZE.width);
+                let white = (1..1 + tiny.width).contains(&x) && (1..1 + tiny.height).contains(&y)
+                    || (8..8 + NEXT.width).contains(&x) && (4..4 + NEXT.height).contains(&y);
+                let expected = if white { [255; 3] } else { [0; 3] };
+                assert_eq!(
+                    pixel, &expected,
+                    "{tiny:?}, {first_is_mask}, {next_is_mask}: {x}, {y}"
+                );
+            }
         }
     }
 }
