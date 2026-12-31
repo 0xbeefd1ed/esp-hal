@@ -2302,6 +2302,16 @@ impl WifiTxToken {
 
         res
     }
+
+    /// Consumes the TX token and sends a frame that is already in memory, such as in the DMA buffer
+    /// of another peripheral. Unlike [`Self::consume_token`], this needs no buffer on the stack.
+    ///
+    /// The Wi-Fi driver copies the frame, so the caller can use the memory again after this
+    /// returns. The frame can be up to `ESP_RADIO_CONFIG_WIFI_MTU` bytes long.
+    pub fn send(self, frame: &mut [u8]) {
+        self.mode.increase_in_flight_counter();
+        esp_wifi_send_data(self.mode, frame);
+    }
 }
 
 // FIXME data here has to be &mut because of `esp_wifi_internal_tx` signature,
